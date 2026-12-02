@@ -1,0 +1,15 @@
+# Dependencies & build output
+node_modules
+dist
+dist-ssr
+
+# Environment variables (keep secrets out of Git)
+.env
+.env.local
+.env.*.local
+
+# Local tooling & OS files
+.vercel
+.DS_Store
+Thumbs.db
+*.local
