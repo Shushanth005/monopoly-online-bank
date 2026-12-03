@@ -1,11 +1,18 @@
 import React, { useEffect, useState } from "react";
-import { ref, onValue, set, push } from "firebase/database";
+import { ref, onValue, set, push, get } from "firebase/database";
 import { db } from "./firebase";
 import { RoomData } from "./types";
 import { BankerView } from "./components/BankerView";
 import { PlayerWalletView } from "./components/PlayerWalletView";
 
 const COLORS = ["#EF4444", "#3B82F6", "#10B981", "#F59E0B", "#8B5CF6", "#EC4899", "#06B6D4", "#F97316"];
+const SESSION_KEY = "monopoly_bank_session_v1";
+
+interface SavedSession {
+  role: "bank" | "player";
+  roomCode: string;
+  playerId?: string;
+}
 
 export default function App() {
   const [role, setRole] = useState<"home" | "bank" | "player">("home");
@@ -18,31 +25,100 @@ export default function App() {
   const [passGoAmount, setPassGoAmount] = useState(200);
   const [roomData, setRoomData] = useState<RoomData | null>(null);
   const [isInviteMode, setIsInviteMode] = useState(false);
+  const [isRestoring, setIsRestoring] = useState(true);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
-  // Detect QR scan (?room=ABCD) or phone screen width
+  const saveSession = (session: SavedSession | null) => {
+    if (!session) {
+      localStorage.removeItem(SESSION_KEY);
+      return;
+    }
+    localStorage.setItem(SESSION_KEY, JSON.stringify(session));
+  };
+
+  const exitToHome = (message?: string) => {
+    saveSession(null);
+    setRole("home");
+    setRoomData(null);
+    setPlayerId("");
+    if (message) setStatusMessage(message);
+  };
+
+  // 1. Restore saved session on load / refresh, or detect QR invite link
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    const code = params.get("room");
+    const urlRoom = params.get("room")?.trim().toUpperCase();
     const isMobileScreen = window.innerWidth < 768;
 
-    if (code) {
-      setRoomCode(code.toUpperCase());
+    const rawSaved = localStorage.getItem(SESSION_KEY);
+    if (rawSaved) {
+      try {
+        const parsed: SavedSession = JSON.parse(rawSaved);
+        // Restore if URL has no conflicting room code, or matches saved room code
+        if (parsed.roomCode && (!urlRoom || urlRoom === parsed.roomCode)) {
+          setRoomCode(parsed.roomCode);
+          if (parsed.playerId) setPlayerId(parsed.playerId);
+          setRole(parsed.role);
+          setIsRestoring(false);
+          return;
+        }
+      } catch {
+        localStorage.removeItem(SESSION_KEY);
+      }
+    }
+
+    if (urlRoom) {
+      setRoomCode(urlRoom);
       setIsInviteMode(true);
     } else if (isMobileScreen) {
       setIsInviteMode(true);
     }
+    setIsRestoring(false);
   }, []);
 
-  // Subscribe to room updates
+  // 2. Keep URL synced with active room & prevent accidental Back-button exit
+  useEffect(() => {
+    if (role === "home" || !roomCode) return;
+
+    const url = new URL(window.location.href);
+    url.searchParams.set("room", roomCode);
+    window.history.replaceState({ inGame: true }, "", url.toString());
+
+    // Push a guard state so pressing phone Back button stays in the wallet
+    window.history.pushState({ inGame: true }, "", url.toString());
+    const handlePopState = () => {
+      window.history.pushState({ inGame: true }, "", url.toString());
+    };
+
+    window.addEventListener("popstate", handlePopState);
+    return () => window.removeEventListener("popstate", handlePopState);
+  }, [role, roomCode]);
+
+  // 3. Subscribe to live room updates & handle deleted rooms or kicked players
   useEffect(() => {
     if (!roomCode || role === "home") return;
     const roomRef = ref(db, `rooms/${roomCode}`);
+
     return onValue(roomRef, (snapshot) => {
-      if (snapshot.exists()) setRoomData(snapshot.val());
+      if (!snapshot.exists()) {
+        exitToHome("Room was closed or does not exist.");
+        return;
+      }
+
+      const data: RoomData = snapshot.val();
+
+      // If this device is a player, verify they haven't been kicked by the Banker
+      if (role === "player" && playerId && !data.players?.[playerId]) {
+        exitToHome("You were removed from the game by the Banker.");
+        return;
+      }
+
+      setRoomData(data);
     });
-  }, [roomCode, role]);
+  }, [roomCode, role, playerId]);
 
   const handleHostBank = async () => {
+    setStatusMessage(null);
     const code = Math.random().toString(36).substring(2, 6).toUpperCase();
     const initialRoom: RoomData = {
       status: "lobby",
@@ -51,12 +127,24 @@ export default function App() {
     await set(ref(db, `rooms/${code}`), initialRoom);
     setRoomCode(code);
     setRole("bank");
+    saveSession({ role: "bank", roomCode: code });
   };
 
   const handleJoinGame = async (e: React.FormEvent) => {
     e.preventDefault();
+    setStatusMessage(null);
     const cleanCode = roomCode.trim().toUpperCase();
     if (!cleanCode || !playerName.trim()) return;
+
+    // Verify room exists before creating a player entry
+    const roomSnap = await get(ref(db, `rooms/${cleanCode}`));
+    if (!roomSnap.exists()) {
+      setStatusMessage(`Room "${cleanCode}" not found. Check the code on the laptop.`);
+      return;
+    }
+
+    const roomVal: RoomData = roomSnap.val();
+    const initialBalance = roomVal.status === "active" ? roomVal.settings.startingCash : 0;
 
     const playersRef = ref(db, `rooms/${cleanCode}/players`);
     const newPlayerRef = push(playersRef);
@@ -66,20 +154,42 @@ export default function App() {
       id: pid,
       name: playerName.trim(),
       color: selectedColor,
-      balance: 0,
+      balance: initialBalance,
     });
 
     setRoomCode(cleanCode);
     setPlayerId(pid);
     setRole("player");
+    saveSession({ role: "player", roomCode: cleanCode, playerId: pid });
   };
 
+  if (isRestoring || (role !== "home" && !roomData)) {
+    return (
+      <div className="min-h-screen bg-black flex items-center justify-center text-zinc-400">
+        Reconnecting to room...
+      </div>
+    );
+  }
+
   if (role === "bank" && roomData) {
-    return <BankerView roomCode={roomCode} room={roomData} />;
+    return (
+      <BankerView
+        roomCode={roomCode}
+        room={roomData}
+        onExitBank={() => exitToHome()}
+      />
+    );
   }
 
   if (role === "player" && roomData) {
-    return <PlayerWalletView roomCode={roomCode} room={roomData} playerId={playerId} />;
+    return (
+      <PlayerWalletView
+        roomCode={roomCode}
+        room={roomData}
+        playerId={playerId}
+        onLeaveGame={() => exitToHome()}
+      />
+    );
   }
 
   return (
@@ -91,6 +201,12 @@ export default function App() {
             {isInviteMode ? "Join Game Wallet" : "Laptop Central Bank + Phone Wallets"}
           </p>
         </div>
+
+        {statusMessage && (
+          <div className="rounded-xl border border-amber-500/30 bg-amber-950/30 px-4 py-3 text-sm text-amber-200 text-center">
+            {statusMessage}
+          </div>
+        )}
 
         {/* Host Laptop Section — hidden when scanned via QR or opened on phone */}
         {!isInviteMode && (

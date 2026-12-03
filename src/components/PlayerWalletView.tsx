@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Landmark, Wallet } from "lucide-react";
+import { Landmark, Wallet, LogOut } from "lucide-react";
 import { Player, RoomData } from "../types";
 import { executeTransfer } from "../utils/bankEngine";
 import { KeypadModal } from "./KeypadModal";
@@ -8,12 +8,14 @@ interface PlayerWalletViewProps {
   roomCode: string;
   room: RoomData;
   playerId: string;
+  onLeaveGame: () => void;
 }
 
 export const PlayerWalletView: React.FC<PlayerWalletViewProps> = ({
   roomCode,
   room,
   playerId,
+  onLeaveGame,
 }) => {
   const [target, setTarget] = useState<{ id: string; name: string } | null>(null);
 
@@ -25,6 +27,12 @@ export const PlayerWalletView: React.FC<PlayerWalletViewProps> = ({
     return <div className="p-6 text-center text-zinc-400">Loading wallet...</div>;
   }
 
+  const handleLeave = () => {
+    if (window.confirm("Leave this game wallet? You will have to rejoin as a new player if you leave.")) {
+      onLeaveGame();
+    }
+  };
+
   return (
     <div className="min-h-screen bg-black p-4 pb-10 max-w-md mx-auto">
       {/* Balance Card */}
@@ -34,9 +42,18 @@ export const PlayerWalletView: React.FC<PlayerWalletViewProps> = ({
             <span className="h-3 w-3 rounded-full" style={{ backgroundColor: me.color }} />
             {me.name}
           </span>
-          <span className="flex items-center gap-1">
-            <Wallet className="w-4 h-4" /> Room {roomCode}
-          </span>
+          <div className="flex items-center gap-3">
+            <span className="flex items-center gap-1">
+              <Wallet className="w-4 h-4" /> {roomCode}
+            </span>
+            <button
+              onClick={handleLeave}
+              title="Leave Room"
+              className="rounded-lg p-1 text-zinc-500 hover:bg-zinc-900 hover:text-red-400 transition"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
         </div>
         <div className="text-4xl font-mono font-bold text-emerald-400 mt-2">
           {currency}

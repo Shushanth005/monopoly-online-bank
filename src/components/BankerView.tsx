@@ -1,7 +1,7 @@
 import React, { useState } from "react";
-import { ref, update } from "firebase/database";
+import { ref, update, remove } from "firebase/database";
 import { QRCodeSVG } from "qrcode.react";
-import { Landmark, Play, RotateCcw, ArrowRight, Sparkles } from "lucide-react";
+import { Landmark, Play, RotateCcw, ArrowRight, Sparkles, UserX, LogOut } from "lucide-react";
 import { db } from "../firebase";
 import { Player, RoomData, Transaction } from "../types";
 import { executeTransfer, revertTransaction } from "../utils/bankEngine";
@@ -10,15 +10,19 @@ import { KeypadModal } from "./KeypadModal";
 interface BankerViewProps {
   roomCode: string;
   room: RoomData;
+  onExitBank: () => void;
 }
 
-export const BankerView: React.FC<BankerViewProps> = ({ roomCode, room }) => {
+export const BankerView: React.FC<BankerViewProps> = ({ roomCode, room, onExitBank }) => {
   const [selectedRecipient, setSelectedRecipient] = useState<Player | null>(null);
+  const [isUndoing, setIsUndoing] = useState(false);
 
   const players = Object.values(room.players || {});
   const transactions = Object.values(room.transactions || {}).sort(
     (a, b) => b.timestamp - a.timestamp
   );
+  const lastActiveTx = transactions.find((tx) => !tx.reverted);
+
   const joinUrl = `${window.location.origin}?room=${roomCode}`;
   const { currency, startingCash, passGoAmount } = room.settings;
 
@@ -43,6 +47,45 @@ export const BankerView: React.FC<BankerViewProps> = ({ roomCode, room }) => {
     );
   };
 
+  const handleKickPlayer = async (player: Player) => {
+    const confirmed = window.confirm(
+      `Remove ${player.name} from the game?${
+        room.status === "active" && player.balance > 0
+          ? ` Their remaining ${currency}${player.balance.toLocaleString()} will return to the Bank.`
+          : ""
+      }`
+    );
+    if (!confirmed) return;
+
+    if (room.status === "active" && player.balance > 0) {
+      await executeTransfer(
+        roomCode,
+        { id: player.id, name: player.name },
+        { id: "BANK", name: "The Bank" },
+        player.balance,
+        "Player Removed / Bankrupt"
+      );
+    }
+
+    await remove(ref(db, `rooms/${roomCode}/players/${player.id}`));
+  };
+
+  const handleUndoLast = async () => {
+    if (!lastActiveTx || isUndoing) return;
+    setIsUndoing(true);
+    try {
+      await revertTransaction(roomCode, lastActiveTx);
+    } finally {
+      setIsUndoing(false);
+    }
+  };
+
+  const handleCloseBankSession = () => {
+    if (window.confirm("Exit Bank view? (You can rejoin anytime, or close the room.)")) {
+      onExitBank();
+    }
+  };
+
   return (
     <div className="min-h-screen bg-black p-6">
       {/* Top Bar */}
@@ -59,16 +102,45 @@ export const BankerView: React.FC<BankerViewProps> = ({ roomCode, room }) => {
           </div>
         </div>
 
-        {room.status === "lobby" && (
+        <div className="flex flex-wrap items-center gap-3">
+          {room.status === "active" && (
+            <button
+              onClick={handleUndoLast}
+              disabled={!lastActiveTx || isUndoing}
+              title={
+                lastActiveTx
+                  ? `Undo: ${lastActiveTx.fromName} → ${lastActiveTx.toName} (${currency}${lastActiveTx.amount})`
+                  : "No transaction to undo"
+              }
+              className="flex items-center gap-2 rounded-xl border border-red-500/30 bg-red-950/20 px-4 py-2.5 text-sm font-semibold text-red-300 disabled:opacity-30 hover:bg-red-950/40 transition"
+            >
+              <RotateCcw className="w-4 h-4" />
+              {lastActiveTx
+                ? `Undo Last (${currency}${lastActiveTx.amount.toLocaleString()})`
+                : "Undo Last"}
+            </button>
+          )}
+
+          {room.status === "lobby" && (
+            <button
+              onClick={handleStartGame}
+              disabled={players.length < 2}
+              className="flex items-center gap-2 rounded-xl bg-emerald-600 px-6 py-2.5 font-bold text-white disabled:opacity-40 hover:bg-emerald-500 transition"
+            >
+              <Play className="w-5 h-5" />
+              Start Game ({players.length} Players)
+            </button>
+          )}
+
           <button
-            onClick={handleStartGame}
-            disabled={players.length < 2}
-            className="flex items-center gap-2 rounded-xl bg-emerald-600 px-6 py-3 font-bold text-white disabled:opacity-40 hover:bg-emerald-500 transition"
+            onClick={handleCloseBankSession}
+            title="Leave Bank Screen"
+            className="flex items-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-900/70 px-3.5 py-2.5 text-sm text-zinc-400 hover:text-white hover:border-zinc-700 transition"
           >
-            <Play className="w-5 h-5" />
-            Start Game ({players.length} Players)
+            <LogOut className="w-4 h-4" />
+            Exit
           </button>
-        )}
+        </div>
       </header>
 
       <main className="mx-auto max-w-6xl grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -101,17 +173,27 @@ export const BankerView: React.FC<BankerViewProps> = ({ roomCode, room }) => {
                 className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 flex flex-col justify-between"
               >
                 <div className="flex items-center justify-between mb-4">
-                  <div className="flex items-center gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
                     <span
-                      className="h-4 w-4 rounded-full"
+                      className="h-4 w-4 shrink-0 rounded-full"
                       style={{ backgroundColor: player.color }}
                     />
-                    <span className="text-lg font-bold">{player.name}</span>
+                    <span className="text-lg font-bold truncate">{player.name}</span>
                   </div>
-                  <span className="text-2xl font-mono font-bold text-emerald-400">
-                    {currency}
-                    {player.balance.toLocaleString()}
-                  </span>
+
+                  <div className="flex items-center gap-3">
+                    <span className="text-2xl font-mono font-bold text-emerald-400">
+                      {currency}
+                      {player.balance.toLocaleString()}
+                    </span>
+                    <button
+                      onClick={() => handleKickPlayer(player)}
+                      title={`Remove ${player.name}`}
+                      className="rounded-lg p-1.5 text-zinc-500 hover:bg-red-950/40 hover:text-red-400 transition"
+                    >
+                      <UserX className="w-4 h-4" />
+                    </button>
+                  </div>
                 </div>
 
                 {room.status === "active" && (
